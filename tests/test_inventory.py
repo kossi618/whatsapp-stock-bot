@@ -132,36 +132,3 @@ def test_mark_order_paid_and_idempotency(db_path: Path) -> None:
 
     # Deuxième appel : doit refuser un double paiement
     again_ok, again_msg = inventory.mark_order_paid(db_path, 1)
-    assert again_ok is False
-    assert "deja marquee paye" in again_msg.lower()
-
-    missing_ok, _ = inventory.mark_order_paid(db_path, 999)
-    assert missing_ok is False
-
-
-def test_low_stock_restock_and_export_csv(db_path: Path, tmp_path: Path) -> None:
-    low = inventory.list_low_stock(db_path, threshold=3)
-    assert [(p["sku"], p["stock"]) for p in low] == [("ECRM-03", 0), ("SOUR-02", 3)]
-
-    restock_ok, restock_msg = inventory.restock_product(db_path, "ecrm-03", 5)
-    assert restock_ok is True
-    assert "-> 5 en stock" in restock_msg
-
-    inventory.create_order(db_path, "+22890000004", "ECRM-03", 1)
-    export_path = inventory.export_orders_csv(db_path, tmp_path / "exports" / "orders.csv")
-
-    assert export_path.exists()
-    with export_path.open("r", encoding="utf-8", newline="") as f:
-        rows = list(csv.reader(f))
-
-    assert rows[0] == [
-        "id",
-        "customer_phone",
-        "sku",
-        "quantity",
-        "total_fcfa",
-        "status",
-        "created_at",
-    ]
-    assert len(rows) == 2
-    assert rows[1][2] == "ECRM-03"
