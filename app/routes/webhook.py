@@ -19,139 +19,147 @@ from app.services.idempotency import (
 webhook_bp = Blueprint("webhook", __name__)
 
 
-def _get_cfg() -> Any:
+def _cfg() -> Any:
     return current_app.config.get("APP_CONFIG")
 
 
-def _resolve_db_and_exports(cfg: Any) -> tuple[Path, Path]:
+def _paths(cfg: Any) -> tuple[Path, Path]:
     base_dir = Path(current_app.config.get("BASE_DIR", Path.cwd()))
-    db_raw = getattr(cfg, "DB_PATH", None) or os.getenv("DATABASE_PATH") or (base_dir / "data" / "stock.sqlite3")
-    exports_raw = (
+    db_path = Path(
+        getattr(cfg, "DB_PATH", None)
+        or current_app.config.get("DATABASE_PATH")
+        or os.getenv("DATABASE_PATH")
+        or (base_dir / "data" / "stock.sqlite3")
+    )
+    exports_dir = Path(
         getattr(cfg, "EXPORTS_DIR", None)
+        or current_app.config.get("EXPORTS_DIR")
         or os.getenv("EXPORTS_DIR")
         or (base_dir / "data" / "exports")
     )
-    return Path(db_raw), Path(exports_raw)
+    return db_path, exports_dir
 
 
-def _resolve_admin_phones(cfg: Any) -> set[str]:
-    phones = load_admin_phones()
-    cfg_admin = getattr(cfg, "ADMIN_PHONE", None)
+def _admins(cfg: Any) -> set[str]:
+    admins = set(load_admin_phones())
+    cfg_admin = getattr(cfg, "ADMIN_PHONE", None) or current_app.config.get("ADMIN_PHONES")
     if cfg_admin:
-        norm = normalize_phone(str(cfg_admin))
-        if norm:
-            phones.add(norm)
-    return phones
+        for raw in str(cfg_admin).split(","):
+            norm = normalize_phone(raw.strip())
+            if norm:
+                admins.add(norm)
+    return admins
 
 
-def _is_dry_run(cfg: Any) -> bool:
-    if os.getenv("DRY_RUN", "").strip():
-        return os.getenv("DRY_RUN", "true").strip().lower() in ("1", "true", "yes", "on")
+def _secret(cfg: Any) -> str:
+    return str(
+        getattr(cfg, "APP_SECRET", None)
+        or current_app.config.get("WHATSAPP_APP_SECRET")
+        or os.getenv("WHATSAPP_APP_SECRET")
+        or ""
+    ).strip()
+
+
+def _dry_run(cfg: Any) -> bool:
+    env_val = os.getenv("DRY_RUN", "").strip().lower()
+    if env_val in ("1", "true", "yes", "on"):
+        return True
+    if env_val in ("0", "false", "no", "off"):
+        return False
     return bool(getattr(cfg, "DRY_RUN", True))
 
 
 def send_whatsapp_text(to_phone: str, body: str) -> bool:
-    """Envoie un message texte via Meta Cloud API, ou affiche en mode DRY_RUN."""
-    cfg = _get_cfg()
-    token = (getattr(cfg, "WHATSAPP_TOKEN", None) or os.getenv("WHATSAPP_TOKEN", "")).strip()
-    phone_number_id = (
-        getattr(cfg, "PHONE_NUMBER_ID", None) or os.getenv("WHATSAPP_PHONE_NUMBER_ID", "")
+    cfg = _cfg()
+    token = str(getattr(cfg, "WHATSAPP_TOKEN", None) or os.getenv("WHATSAPP_TOKEN") or "").strip()
+    phone_id = str(
+        getattr(cfg, "PHONE_NUMBER_ID", None) or os.getenv("WHATSAPP_PHONE_NUMBER_ID") or ""
     ).strip()
-    api_version = getattr(cfg, "GRAPH_API_VERSION", None) or os.getenv("GRAPH_API_VERSION", "v21.0")
+    api_ver = str(
+        getattr(cfg, "GRAPH_API_VERSION", None) or os.getenv("GRAPH_API_VERSION") or "v21.0"
+    ).strip()
 
-    if _is_dry_run(cfg) or not token or not phone_number_id:
+    if _dry_run(cfg) or not token or not phone_id:
         current_app.logger.info("[DRY-RUN WhatsApp -> %s] %s", to_phone, body)
         return False
 
-    url = f"https://graph.facebook.com/{api_version}/{phone_number_id}/messages"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "messaging_product": "whatsapp",
-        "to": to_phone,
-        "type": "text",
-        "text": {"body": body},
-    }
-    resp = requests.post(url, headers=headers, json=payload, timeout=10)
+    url = f"https://graph.facebook.com/{api_ver}/{phone_id}/messages"
+    resp = requests.post(
+        url,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        json={
+            "messaging_product": "whatsapp",
+            "to": to_phone,
+            "type": "text",
+            "text": {"body": body},
+        },
+        timeout=10,
+    )
     resp.raise_for_status()
     return True
 
 
 def _extract_messages(payload: dict[str, Any]) -> list[tuple[str | None, str, str]]:
-    """Extrait (message_id, sender_phone, text_body) depuis un payload Cloud API."""
-    items: list[tuple[str | None, str, str]] = []
+    out: list[tuple[str | None, str, str]] = []
     for entry in payload.get("entry", []):
         for change in entry.get("changes", []):
             value = change.get("value", {})
             for msg in value.get("messages", []):
                 if msg.get("type") == "text":
-                    msg_id = msg.get("id")
                     sender = normalize_phone(msg.get("from"))
                     body = ((msg.get("text") or {}).get("body") or "").strip()
                     if sender and body:
-                        items.append((msg_id, sender, body))
-    return items
+                        out.append((msg.get("id"), sender, body))
+    return out
 
 
-def _dispatch_reply(db_path: Path, exports_dir: Path, sender: str, text: str, admin_phones: set[str], cfg: Any) -> str:
+def _dispatch(cfg: Any, db_path: Path, exports_dir: Path, sender: str, text: str, admins: set[str]) -> str:
     try:
         return handle_whatsapp_command(
             db_path=db_path,
             exports_dir=exports_dir,
             sender_phone=sender,
             text=text,
-            admin_phones=admin_phones,
+            admin_phones=admins,
         )
     except Exception:
         admin_phone = getattr(cfg, "ADMIN_PHONE", "") if cfg else ""
         return handle_message(db_path, sender, text, admin_phone=admin_phone)
 
 
-def _process_webhook_post():
-    cfg = _get_cfg()
-    app_secret = (getattr(cfg, "APP_SECRET", None) or os.getenv("WHATSAPP_APP_SECRET", "")).strip()
-    signature = request.headers.get("X-Hub-Signature-256")
+def _handle_webhook_post():
+    cfg = _cfg()
     raw_body = request.get_data()
-
-    # En test unitaire sans secret configuré, garde la possibilité de bypasser uniquement si EXPLICITEMENT autorisé
+    sig = request.headers.get("X-Hub-Signature-256")
     require_sig = os.getenv("REQUIRE_META_SIGNATURE", "true").strip().lower() in ("1", "true", "yes", "on")
-    if require_sig and not verify_meta_signature(raw_body, signature, app_secret):
+
+    if require_sig and not verify_meta_signature(raw_body, sig, _secret(cfg)):
         return jsonify({"error": "invalid signature"}), 401
 
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify({"error": "invalid json payload"}), 400
 
-    db_path, exports_dir = _resolve_db_and_exports(cfg)
-    admin_phones = _resolve_admin_phones(cfg)
+    db_path, exports_dir = _paths(cfg)
+    admins = _admins(cfg)
     replies: list[dict[str, str]] = []
 
-    for message_id, sender_phone, text in _extract_messages(payload):
-        if not claim_message(db_path, message_id, sender_phone):
-            replies.append(
-                {
-                    "message_id": message_id or "",
-                    "to": sender_phone,
-                    "status": "duplicate_ignored",
-                }
-            )
+    for msg_id, sender, text in _extract_messages(payload):
+        if not claim_message(db_path, msg_id, sender):
+            replies.append({"message_id": msg_id or "", "to": sender, "status": "duplicate_ignored"})
             continue
-
         try:
-            reply_text = _dispatch_reply(db_path, exports_dir, sender_phone, text, admin_phones, cfg)
-            sent = send_whatsapp_text(sender_phone, reply_text)
-            mark_message_processed(db_path, message_id)
+            reply = _dispatch(cfg, db_path, exports_dir, sender, text, admins)
+            sent = send_whatsapp_text(sender, reply)
+            mark_message_processed(db_path, msg_id)
         except Exception:
-            release_message_claim(db_path, message_id)
+            release_message_claim(db_path, msg_id)
             raise
-
         replies.append(
             {
-                "message_id": message_id or "",
-                "to": sender_phone,
-                "reply": reply_text,
+                "message_id": msg_id or "",
+                "to": sender,
+                "reply": reply,
                 "sent_via_meta": "true" if sent else "false",
             }
         )
@@ -161,35 +169,33 @@ def _process_webhook_post():
 
 @webhook_bp.get("/webhook")
 def verify_webhook():
-    cfg = _get_cfg()
+    cfg = _cfg()
     verify_token = getattr(cfg, "VERIFY_TOKEN", None) or os.getenv("VERIFY_TOKEN", "")
-    mode = request.args.get("hub.mode")
-    token = request.args.get("hub.verify_token")
-    challenge = request.args.get("hub.challenge")
-
-    if mode == "subscribe" and verify_token and token == verify_token:
-        return challenge, 200
+    if (
+        request.args.get("hub.mode") == "subscribe"
+        and verify_token
+        and request.args.get("hub.verify_token") == verify_token
+    ):
+        return request.args.get("hub.challenge"), 200
     return "Forbidden", 403
 
 
 @webhook_bp.post("/webhook")
 def receive_webhook():
-    return _process_webhook_post()
+    return _handle_webhook_post()
 
 
 @webhook_bp.post("/webhook/whatsapp")
 def whatsapp_webhook():
-    return _process_webhook_post()
+    return _handle_webhook_post()
 
 
 @webhook_bp.post("/local-test")
 def local_test():
-    """Endpoint de test sans Meta ni ngrok."""
-    cfg = _get_cfg()
+    cfg = _cfg()
     payload = request.get_json(silent=True) or {}
-    sender = normalize_phone(payload.get("from", "22890000000"))
+    sender = normalize_phone(payload.get("from", "22890000000")) or "22890000000"
     text = (payload.get("text") or "catalogue").strip()
-    db_path, exports_dir = _resolve_db_and_exports(cfg)
-    admin_phones = _resolve_admin_phones(cfg)
-    reply = _dispatch_reply(db_path, exports_dir, sender, text, admin_phones, cfg)
+    db_path, exports_dir = _paths(cfg)
+    reply = _dispatch(cfg, db_path, exports_dir, sender, text, _admins(cfg))
     return jsonify({"reply": reply}), 200
