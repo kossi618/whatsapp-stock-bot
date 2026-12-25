@@ -66,7 +66,12 @@ def handle_whatsapp_command(
     if upper in {"EXPORT", "EXPORT CSV"}:
         if not is_admin:
             return "Acces refuse : commande reservee aux administrateurs."
-        out_path = inventory.export_orders_csv(db_path, exports_dir / "orders.csv")
+        out_path = inventory.export_orders_csv(
+            db_path,
+            exports_dir / "orders.csv",
+            excel_bom=True,
+            delimiter=";",
+        )
         return f"Export CSV genere : {out_path.name}"
 
     # 6. ATTENTE (admin - bonus pratique)
