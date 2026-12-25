@@ -127,13 +127,13 @@ def test_mark_order_paid_and_idempotency(db_path: Path) -> None:
 
     paid_ok, paid_msg = inventory.mark_order_paid(db_path, 1)
     assert paid_ok is True
-    assert "PAYEE" in paid_msg
+    assert "payee" in paid_msg.lower()
     assert inventory.list_pending_orders(db_path) == []
 
     # Deuxième appel : doit refuser un double paiement
     again_ok, again_msg = inventory.mark_order_paid(db_path, 1)
     assert again_ok is False
-    assert "deja marquee PAYEE" in again_msg
+    assert "deja marquee paye" in again_msg.lower()
 
     missing_ok, _ = inventory.mark_order_paid(db_path, 999)
     assert missing_ok is False

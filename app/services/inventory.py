@@ -1,19 +1,27 @@
-from pathlib import Path
-from app.db import get_connection
+from __future__ import annotations
+
 import csv
+from pathlib import Path
+
+from app.db import get_connection, immediate_transaction, init_db
+from app.security import normalize_phone
 
 
-def list_products(db_path: Path) -> list[dict]:
-    with get_connection(db_path) as conn:
+def list_products(db_path: Path | str) -> list[dict]:
+    conn = get_connection(db_path)
+    try:
         rows = conn.execute(
             "SELECT sku, name, price_fcfa, stock FROM products ORDER BY name"
         ).fetchall()
+    finally:
+        conn.close()
     return [dict(r) for r in rows]
 
 
-def search_products(db_path: Path, query: str) -> list[dict]:
+def search_products(db_path: Path | str, query: str) -> list[dict]:
     pattern = f"%{query.strip().lower()}%"
-    with get_connection(db_path) as conn:
+    conn = get_connection(db_path)
+    try:
         rows = conn.execute(
             """
             SELECT sku, name, price_fcfa, stock
@@ -23,54 +31,72 @@ def search_products(db_path: Path, query: str) -> list[dict]:
             """,
             (pattern, pattern),
         ).fetchall()
+    finally:
+        conn.close()
     return [dict(r) for r in rows]
 
 
-def create_order(db_path: Path, customer_phone: str, sku: str, qty: int) -> tuple[bool, str]:
-    if qty <= 0:
-        return False, "La quantite doit etre superieure a 0."
+def create_order(
+    db_path: Path | str,
+    customer_phone: str,
+    sku: str,
+    quantity: int,
+) -> tuple[bool, str]:
+    """Crée une commande et décrémente le stock de façon atomique."""
+    path = Path(db_path)
+    init_db(path)
 
-    with get_connection(db_path) as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    clean_sku = sku.strip().upper()
+    phone = normalize_phone(customer_phone) or customer_phone.strip()
+
+    if quantity <= 0:
+        return False, "Quantite invalide : doit etre superieure a 0."
+
+    with immediate_transaction(path) as conn:
         product = conn.execute(
-            "SELECT sku, name, price_fcfa, stock FROM products WHERE UPPER(sku) = UPPER(?)",
-            (sku.strip(),),
+            "SELECT sku, name, price_fcfa, stock FROM products WHERE sku = ?",
+            (clean_sku,),
         ).fetchone()
 
-        if not product:
-            conn.rollback()
-            return False, f"Reference introuvable : {sku}."
+        if product is None:
+            return False, f"Reference introuvable : {clean_sku}."
 
-        if product["stock"] < qty:
-            conn.rollback()
+        if product["stock"] < quantity:
             return (
                 False,
-                f"Stock insuffisant pour {product['name']} (dispo : {product['stock']}).",
+                f"Stock insuffisant pour {clean_sku} ({product['stock']} disponible(s)).",
             )
 
-        total = product["price_fcfa"] * qty
-        conn.execute(
-            "UPDATE products SET stock = stock - ? WHERE sku = ?",
-            (qty, product["sku"]),
-        )
-        cur = conn.execute(
+        updated = conn.execute(
             """
-            INSERT INTO orders (customer_phone, sku, quantity, total_fcfa)
-            VALUES (?, ?, ?, ?)
+            UPDATE products
+            SET stock = stock - ?
+            WHERE sku = ? AND stock >= ?
             """,
-            (customer_phone, product["sku"], qty, total),
+            (quantity, clean_sku, quantity),
         )
-        conn.commit()
+        if updated.rowcount != 1:
+            return False, f"Stock insuffisant pour {clean_sku}."
 
-        return (
-            True,
-            f"Commande #{cur.lastrowid} enregistree : {qty}x {product['name']} "
-            f"({total:,} FCFA). Paiement manuel TMoney / Flooz a confirmer.",
+        total_fcfa = int(product["price_fcfa"]) * quantity
+        cursor = conn.execute(
+            """
+            INSERT INTO orders (customer_phone, sku, quantity, total_fcfa, status)
+            VALUES (?, ?, ?, ?, 'EN_ATTENTE_TMONEY_FLOOZ')
+            """,
+            (phone, clean_sku, quantity, total_fcfa),
         )
+        order_id = cursor.lastrowid
+
+    return (
+        True,
+        f"Commande #{order_id} creee : {clean_sku} x{quantity} ({total_fcfa:,} FCFA, attente TMoney/Flooz).",
+    )
 
 
-def list_pending_orders(db_path: Path, limit: int = 10) -> list[dict]:
-    with get_connection(db_path) as conn:
+def list_pending_orders(db_path: Path | str, limit: int = 10) -> list[dict]:
+    conn = get_connection(db_path)
+    try:
         rows = conn.execute(
             """
             SELECT id, customer_phone, sku, quantity, total_fcfa, status, created_at
@@ -81,35 +107,51 @@ def list_pending_orders(db_path: Path, limit: int = 10) -> list[dict]:
             """,
             (limit,),
         ).fetchall()
+    finally:
+        conn.close()
     return [dict(r) for r in rows]
 
 
-def mark_order_paid(db_path: Path, order_id: int) -> tuple[bool, str]:
-    with get_connection(db_path) as conn:
-        conn.execute("BEGIN IMMEDIATE")
+def mark_order_paid(
+    db_path: Path | str,
+    order_id: int,
+) -> tuple[bool, str]:
+    """Passe une commande en PAYE de façon idempotente sous verrou d'écriture."""
+    path = Path(db_path)
+    init_db(path)
+
+    if order_id <= 0:
+        return False, "Identifiant de commande invalide."
+
+    with immediate_transaction(path) as conn:
         order = conn.execute(
-            "SELECT id, status, total_fcfa FROM orders WHERE id = ?",
+            "SELECT id, sku, quantity, total_fcfa, status FROM orders WHERE id = ?",
             (order_id,),
         ).fetchone()
 
-        if not order:
-            conn.rollback()
+        if order is None:
             return False, f"Commande #{order_id} introuvable."
 
-        if order["status"] == "PAYEE":
-            conn.rollback()
-            return False, f"Commande #{order_id} deja marquee PAYEE."
+        if order["status"] == "PAYE":
+            return False, f"Commande #{order_id} deja marquee PAYE."
 
-        conn.execute(
-            "UPDATE orders SET status = 'PAYEE' WHERE id = ?",
+        updated = conn.execute(
+            """
+            UPDATE orders
+            SET status = 'PAYE'
+            WHERE id = ? AND status != 'PAYE'
+            """,
             (order_id,),
         )
-        conn.commit()
-        return True, f"Commande #{order_id} confirmee PAYEE ({order['total_fcfa']:,} FCFA)."
+        if updated.rowcount != 1:
+            return False, f"Commande #{order_id} deja marquee PAYE."
+
+    return True, f"Commande #{order_id} payee ({int(order['total_fcfa']):,} FCFA)."
 
 
-def list_low_stock(db_path: Path, threshold: int = 3) -> list[dict]:
-    with get_connection(db_path) as conn:
+def list_low_stock(db_path: Path | str, threshold: int = 3) -> list[dict]:
+    conn = get_connection(db_path)
+    try:
         rows = conn.execute(
             """
             SELECT sku, name, stock
@@ -119,37 +161,47 @@ def list_low_stock(db_path: Path, threshold: int = 3) -> list[dict]:
             """,
             (threshold,),
         ).fetchall()
+    finally:
+        conn.close()
     return [dict(r) for r in rows]
 
 
-def restock_product(db_path: Path, sku: str, qty: int) -> tuple[bool, str]:
+def restock_product(db_path: Path | str, sku: str, qty: int) -> tuple[bool, str]:
+    """Réapprovisionne un produit sous transaction immédiate."""
     if qty <= 0:
         return False, "La quantite de reapprovisionnement doit etre superieure a 0."
 
-    with get_connection(db_path) as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    path = Path(db_path)
+    init_db(path)
+    clean_sku = sku.strip().upper()
+
+    with immediate_transaction(path) as conn:
         product = conn.execute(
-            "SELECT sku, name, stock FROM products WHERE UPPER(sku) = UPPER(?)",
-            (sku.strip(),),
+            "SELECT sku, name, stock FROM products WHERE UPPER(sku) = ?",
+            (clean_sku,),
         ).fetchone()
 
         if not product:
-            conn.rollback()
             return False, f"Reference introuvable : {sku}."
 
-        new_stock = product["stock"] + qty
+        new_stock = int(product["stock"]) + qty
         conn.execute(
             "UPDATE products SET stock = ? WHERE sku = ?",
             (new_stock, product["sku"]),
         )
-        conn.commit()
-        return True, f"Stock mis a jour : [{product['sku']}] {product['name']} -> {new_stock} en stock."
+
+    return (
+        True,
+        f"Stock mis a jour : [{product['sku']}] {product['name']} -> {new_stock} en stock.",
+    )
 
 
+def export_orders_csv(db_path: Path | str, output_path: Path | str) -> Path:
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
 
-def export_orders_csv(db_path: Path, output_path: Path) -> Path:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with get_connection(db_path) as conn:
+    conn = get_connection(db_path)
+    try:
         rows = conn.execute(
             """
             SELECT id, customer_phone, sku, quantity, total_fcfa, status, created_at
@@ -157,11 +209,25 @@ def export_orders_csv(db_path: Path, output_path: Path) -> Path:
             ORDER BY id ASC
             """
         ).fetchall()
+    finally:
+        conn.close()
 
-    with output_path.open("w", newline="", encoding="utf-8") as f:
+    with out.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["id", "customer_phone", "sku", "quantity", "total_fcfa", "status", "created_at"])
+        writer.writerow(
+            ["id", "customer_phone", "sku", "quantity", "total_fcfa", "status", "created_at"]
+        )
         for r in rows:
-            writer.writerow([r["id"], r["customer_phone"], r["sku"], r["quantity"], r["total_fcfa"], r["status"], r["created_at"]])
+            writer.writerow(
+                [
+                    r["id"],
+                    r["customer_phone"],
+                    r["sku"],
+                    r["quantity"],
+                    r["total_fcfa"],
+                    r["status"],
+                    r["created_at"],
+                ]
+            )
 
-    return output_path
+    return out
