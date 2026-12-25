@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import hashlib
 import hmac
 import importlib
@@ -152,6 +153,7 @@ def webhook_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "client": client,
         "db_path": db_path,
         "export_dir": export_dir,
+        "admin_phone": ADMIN_PHONE,
         "sent_messages": sent_messages,
         "post_command": post_command,
     }
@@ -222,7 +224,7 @@ def test_webhook_stock_cmd_paye_restock_and_export_flow(webhook_client) -> None:
         webhook_client["db_path"].parent.rglob("*.csv")
     )
     assert csv_candidates, "Aucun fichier CSV généré après la commande EXPORT."
-    csv_content = csv_candidates[0].read_text(encoding="utf-8")
+    csv_content = csv_candidates[0].read_text(encoding="utf-8-sig")
     assert "CHG-USB" in csv_content
     assert "PAYE" in csv_content
 
@@ -249,6 +251,8 @@ def test_webhook_retry_idempotency_does_not_duplicate_order(webhook_client) -> N
     assert len(pending) == 1
     products = {p["sku"]: p for p in inventory.list_products(db_path)}
     assert products["ECO-BT"]["stock"] == 5
+
+
 def _count_rows(db_path: Path, table: str) -> int:
     with sqlite3.connect(db_path) as conn:
         return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
@@ -305,6 +309,8 @@ def test_webhook_rejects_missing_or_invalid_hmac_without_writing_db(
                 (f"wamid.unauth.{case}",),
             ).fetchone()
             assert claimed is None
+
+
 @pytest.mark.parametrize(
     ("mode", "token", "challenge", "expected_status", "expected_body"),
     [
@@ -343,3 +349,59 @@ def test_webhook_get_verify_challenge(
 
     assert res.status_code == expected_status
     assert res.get_data(as_text=True) == expected_body
+
+
+def test_webhook_admin_export_generates_excel_utf8_bom_csv(
+    webhook_client,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = webhook_client["client"]
+    app = client.application
+    post_command = webhook_client["post_command"]
+
+    exports_dir = tmp_path / "exports"
+    exports_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("EXPORTS_DIR", str(exports_dir))
+    monkeypatch.setenv("EXPORT_DIR", str(exports_dir))
+    app.config["EXPORTS_DIR"] = exports_dir
+    cfg = app.config.get("APP_CONFIG")
+    if cfg is not None:
+        monkeypatch.setattr(cfg, "EXPORTS_DIR", exports_dir, raising=False)
+
+    res = post_command(
+        sender_phone=webhook_client["admin_phone"],
+        text="EXPORT",
+        message_id="wamid.admin.export.excel.1",
+    )
+
+    assert res.status_code in (200, 202)
+    body = res.get_data(as_text=True).lower()
+    assert "export" in body or "orders.csv" in body
+
+    candidates = sorted(
+        list(exports_dir.glob("*.csv"))
+        + list(webhook_client["export_dir"].glob("*.csv"))
+        + list(webhook_client["db_path"].parent.rglob("orders*.csv")),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    assert candidates, "Aucun fichier CSV généré par la commande admin EXPORT"
+
+    csv_path = candidates[0]
+    raw = csv_path.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf"), "Le BOM UTF-8 (EF BB BF) est manquant"
+
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.reader(f, delimiter=";"))
+
+    assert rows[0] == [
+        "id",
+        "customer_phone",
+        "sku",
+        "quantity",
+        "total_fcfa",
+        "status",
+        "created_at",
+    ]
