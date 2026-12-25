@@ -305,3 +305,41 @@ def test_webhook_rejects_missing_or_invalid_hmac_without_writing_db(
                 (f"wamid.unauth.{case}",),
             ).fetchone()
             assert claimed is None
+@pytest.mark.parametrize(
+    ("mode", "token", "challenge", "expected_status", "expected_body"),
+    [
+        ("subscribe", "test-verify-token", "challenge-123", 200, "challenge-123"),
+        ("subscribe", "wrong-token", "challenge-123", 403, "Forbidden"),
+        ("subscribe", "", "challenge-123", 403, "Forbidden"),
+    ],
+)
+def test_webhook_get_verify_challenge(
+    webhook_client,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    token: str,
+    challenge: str,
+    expected_status: int,
+    expected_body: str,
+) -> None:
+    client = webhook_client["client"]
+    app = client.application
+    verify_token = "test-verify-token"
+
+    monkeypatch.setenv("VERIFY_TOKEN", verify_token)
+    cfg = app.config.get("APP_CONFIG")
+    if cfg is not None:
+        monkeypatch.setattr(cfg, "VERIFY_TOKEN", verify_token, raising=False)
+    app.config["VERIFY_TOKEN"] = verify_token
+
+    res = client.get(
+        "/webhook",
+        query_string={
+            "hub.mode": mode,
+            "hub.verify_token": token,
+            "hub.challenge": challenge,
+        },
+    )
+
+    assert res.status_code == expected_status
+    assert res.get_data(as_text=True) == expected_body

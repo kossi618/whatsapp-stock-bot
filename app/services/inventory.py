@@ -1,10 +1,34 @@
 from __future__ import annotations
 
 import csv
+import sqlite3
 from pathlib import Path
 
 from app.db import get_connection, immediate_transaction, init_db
 from app.security import normalize_phone
+
+
+def _ensure_db_initialized(path: Path) -> None:
+    if not path.exists() or path.stat().st_size == 0:
+        init_db(path)
+        return
+
+    conn = get_connection(path)
+    try:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('products', 'orders')"
+            ).fetchall()
+        }
+    finally:
+        conn.close()
+
+    if not {"products", "orders"}.issubset(tables):
+        try:
+            init_db(path)
+        except sqlite3.OperationalError:
+            pass
 
 
 def list_products(db_path: Path | str) -> list[dict]:
@@ -44,7 +68,7 @@ def create_order(
 ) -> tuple[bool, str]:
     """Crée une commande et décrémente le stock de façon atomique."""
     path = Path(db_path)
-    init_db(path)
+    _ensure_db_initialized(path)
 
     clean_sku = sku.strip().upper()
     phone = normalize_phone(customer_phone) or customer_phone.strip()
@@ -118,7 +142,7 @@ def mark_order_paid(
 ) -> tuple[bool, str]:
     """Passe une commande en PAYE de façon idempotente sous verrou d'écriture."""
     path = Path(db_path)
-    init_db(path)
+    _ensure_db_initialized(path)
 
     if order_id <= 0:
         return False, "Identifiant de commande invalide."
@@ -172,7 +196,7 @@ def restock_product(db_path: Path | str, sku: str, qty: int) -> tuple[bool, str]
         return False, "La quantite de reapprovisionnement doit etre superieure a 0."
 
     path = Path(db_path)
-    init_db(path)
+    _ensure_db_initialized(path)
     clean_sku = sku.strip().upper()
 
     with immediate_transaction(path) as conn:
@@ -196,7 +220,13 @@ def restock_product(db_path: Path | str, sku: str, qty: int) -> tuple[bool, str]
     )
 
 
-def export_orders_csv(db_path: Path | str, output_path: Path | str) -> Path:
+def export_orders_csv(
+    db_path: Path | str,
+    output_path: Path | str,
+    *,
+    excel_bom: bool = False,
+    delimiter: str = ",",
+) -> Path:
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -212,8 +242,9 @@ def export_orders_csv(db_path: Path | str, output_path: Path | str) -> Path:
     finally:
         conn.close()
 
-    with out.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
+    encoding = "utf-8-sig" if excel_bom else "utf-8"
+    with out.open("w", newline="", encoding=encoding) as f:
+        writer = csv.writer(f, delimiter=delimiter, lineterminator="\r\n")
         writer.writerow(
             ["id", "customer_phone", "sku", "quantity", "total_fcfa", "status", "created_at"]
         )
