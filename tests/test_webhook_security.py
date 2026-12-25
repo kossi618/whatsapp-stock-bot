@@ -116,7 +116,9 @@ def test_webhook_accepts_valid_signature_and_invalid_json(flask_client) -> None:
         headers={"X-Hub-Signature-256": _sign_payload(valid_body, secret)},
     )
     assert resp_200.status_code == 200
-    assert resp_200.get_json() == {"status": "ok"}
+    body = resp_200.get_json()
+    assert body["status"] == "ok"
+    assert isinstance(body.get("replies"), list)
 
 
 def test_webhook_admin_command_filtering(flask_client, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -124,11 +126,12 @@ def test_webhook_admin_command_filtering(flask_client, monkeypatch: pytest.Monke
     recorded_calls: list[tuple[str, str, bool]] = []
 
     def fake_is_admin(phone: str | None, admin_phones=None) -> bool:
-        allowed = normalize_phone(phone) == "22890000001"
-        recorded_calls.append(("is_admin", normalize_phone(phone), allowed))
+        normalized = normalize_phone(phone)
+        allowed = normalized == "22890000001"
+        recorded_calls.append(("is_admin", normalized, allowed))
         return allowed
 
-    monkeypatch.setattr("app.routes.webhook.is_admin_phone", fake_is_admin)
+    monkeypatch.setattr("app.services.command_router.is_admin_phone", fake_is_admin)
 
     non_admin_body = _sample_whatsapp_payload("22899999999", "RESTOCK CLAV-01 5")
     resp = client.post(
