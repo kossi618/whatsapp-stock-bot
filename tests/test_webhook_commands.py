@@ -249,3 +249,59 @@ def test_webhook_retry_idempotency_does_not_duplicate_order(webhook_client) -> N
     assert len(pending) == 1
     products = {p["sku"]: p for p in inventory.list_products(db_path)}
     assert products["ECO-BT"]["stock"] == 5
+def _count_rows(db_path: Path, table: str) -> int:
+    with sqlite3.connect(db_path) as conn:
+        return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+
+@pytest.mark.parametrize(
+    ("case", "header_value"),
+    [
+        ("missing_signature", None),
+        ("invalid_hmac", "sha256=" + "0" * 64),
+    ],
+)
+def test_webhook_rejects_missing_or_invalid_hmac_without_writing_db(
+    webhook_client,
+    case: str,
+    header_value: str | None,
+) -> None:
+    client = webhook_client["client"]
+    endpoint = _resolve_webhook_path(client.application)
+    db_path = webhook_client["db_path"]
+    sent = webhook_client["sent_messages"]
+
+    products_before = {p["sku"]: p["stock"] for p in inventory.list_products(db_path)}
+    orders_before = _count_rows(db_path, "orders")
+
+    payload = _build_whatsapp_payload(
+        sender_phone=CLIENT_PHONE,
+        text="CMD CHG-USB 2",
+        message_id=f"wamid.unauth.{case}",
+    )
+    raw_body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if header_value is not None:
+        headers["X-Hub-Signature-256"] = header_value
+
+    res = client.post(endpoint, data=raw_body, headers=headers)
+
+    assert res.status_code == 401
+    assert sent == []
+    assert _count_rows(db_path, "orders") == orders_before
+    products_after = {p["sku"]: p["stock"] for p in inventory.list_products(db_path)}
+    assert products_after == products_before
+
+    with sqlite3.connect(db_path) as conn:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "processed_messages" in tables:
+            claimed = conn.execute(
+                "SELECT 1 FROM processed_messages WHERE message_id = ?",
+                (f"wamid.unauth.{case}",),
+            ).fetchone()
+            assert claimed is None

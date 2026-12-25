@@ -40,15 +40,12 @@ DEMO_PRODUCTS = [
 ]
 
 
-def get_connection(db_path: Path | str, *, timeout: float = 30.0) -> sqlite3.Connection:
+def get_connection(db_path: Path | str) -> sqlite3.Connection:
     path = Path(db_path)
-    if str(path) != ":memory:":
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-    conn = sqlite3.connect(str(path), timeout=timeout, isolation_level=None)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 10000;")
-    conn.execute("PRAGMA synchronous = NORMAL;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 
