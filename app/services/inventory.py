@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import csv
-import sqlite3
+import os
+import tempfile
 from pathlib import Path
+from typing import Iterable, Sequence
 
 from app.db import get_connection, immediate_transaction, init_db
 from app.security import normalize_phone
@@ -27,7 +29,7 @@ def _ensure_db_initialized(path: Path) -> None:
     if not {"products", "orders"}.issubset(tables):
         try:
             init_db(path)
-        except sqlite3.OperationalError:
+        except Exception:
             pass
 
 
@@ -220,45 +222,78 @@ def restock_product(db_path: Path | str, sku: str, qty: int) -> tuple[bool, str]
     )
 
 
-def export_orders_csv(
-    db_path: Path | str,
-    output_path: Path | str,
-    *,
-    excel_bom: bool = False,
-    delimiter: str = ",",
+def write_orders_csv_atomic(
+    out_path: Path | str,
+    headers: Sequence[str],
+    rows: Iterable[Sequence[object]],
 ) -> Path:
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    """Écrit un CSV Excel (utf-8-sig, séparateur ';') de façon atomique."""
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8-sig",
+            newline="",
+            dir=target.parent,
+            prefix=f".{target.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            writer = csv.writer(tmp_file, delimiter=";", lineterminator="\r\n")
+            writer.writerow(headers)
+            writer.writerows(rows)
+
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+
+        os.replace(tmp_path, target)
+        tmp_path = None
+        return target
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def export_orders_csv(db_path: Path | str, out_path: Path | str) -> Path:
+    headers = [
+        "id",
+        "customer_phone",
+        "sku",
+        "quantity",
+        "total_fcfa",
+        "status",
+        "created_at",
+    ]
 
     conn = get_connection(db_path)
     try:
-        rows = conn.execute(
+        cur = conn.execute(
             """
             SELECT id, customer_phone, sku, quantity, total_fcfa, status, created_at
             FROM orders
             ORDER BY id ASC
             """
-        ).fetchall()
+        )
+        rows = [
+            [
+                row["id"],
+                row["customer_phone"],
+                row["sku"],
+                row["quantity"],
+                row["total_fcfa"],
+                row["status"],
+                row["created_at"],
+            ]
+            for row in cur.fetchall()
+        ]
     finally:
         conn.close()
 
-    encoding = "utf-8-sig" if excel_bom else "utf-8"
-    with out.open("w", newline="", encoding=encoding) as f:
-        writer = csv.writer(f, delimiter=delimiter, lineterminator="\r\n")
-        writer.writerow(
-            ["id", "customer_phone", "sku", "quantity", "total_fcfa", "status", "created_at"]
-        )
-        for r in rows:
-            writer.writerow(
-                [
-                    r["id"],
-                    r["customer_phone"],
-                    r["sku"],
-                    r["quantity"],
-                    r["total_fcfa"],
-                    r["status"],
-                    r["created_at"],
-                ]
-            )
-
-    return out
+    return write_orders_csv_atomic(out_path, headers, rows)

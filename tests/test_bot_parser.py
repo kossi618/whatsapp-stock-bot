@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 from pathlib import Path
 
 from app.db import init_db
@@ -75,6 +76,18 @@ def test_export_command_generates_csv(tmp_path: Path) -> None:
     csv_path = tmp_path / "exports" / "orders.csv"
     assert csv_path.exists()
 
-    content = csv_path.read_text(encoding="utf-8")
-    assert "id,customer_phone,sku,quantity,total_fcfa,status,created_at" in content
-    assert "CHG-USB,2,10000,PAYE" in content
+    raw = csv_path.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")
+
+    content = raw.decode("utf-8-sig")
+    rows = list(csv.reader(content.splitlines(), delimiter=";"))
+    assert rows[0] == [
+        "id",
+        "customer_phone",
+        "sku",
+        "quantity",
+        "total_fcfa",
+        "status",
+        "created_at",
+    ]
+    assert rows[1][1:6] == [CLIENT, "CHG-USB", "2", "10000", "PAYE"]
