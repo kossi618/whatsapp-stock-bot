@@ -297,3 +297,27 @@ def export_orders_csv(db_path: Path | str, out_path: Path | str) -> Path:
         conn.close()
 
     return write_orders_csv_atomic(out_path, headers, rows)
+
+def prune_export_fallbacks(exports_dir: Path | str, keep: int = 10) -> list[Path]:
+    """Supprime les anciens replis orders_*.csv au-delà de `keep`, sans toucher à orders.csv."""
+    directory = Path(exports_dir)
+    if keep < 0 or not directory.exists():
+        return []
+
+    candidates = [
+        p
+        for p in directory.glob("orders_*.csv")
+        if p.is_file() and p.name != "orders.csv"
+    ]
+    candidates.sort(key=lambda p: p.name, reverse=True)
+
+    removed: list[Path] = []
+    for old_path in candidates[keep:]:
+        try:
+            old_path.unlink()
+            removed.append(old_path)
+        except OSError:
+            # Fichier encore verrouillé sous Windows (ex. Excel) : on ignore sans casser EXPORT.
+            continue
+
+    return removed

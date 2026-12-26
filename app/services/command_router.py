@@ -1,8 +1,10 @@
 from __future__ import annotations
-
+from datetime import datetime
+import logging
+import time
 import re
 from pathlib import Path
-
+import uuid
 from app.security import is_admin_phone
 from app.services import inventory
 
@@ -92,3 +94,84 @@ def handle_whatsapp_command(
         "- CMD <SKU> <QTE>\n"
         "Admin : PAYE <id>, RESTOCK <SKU> <QTE>, EXPORT, ATTENTE"
     )
+def _fallback_export_path(exports_dir: Path) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    candidate = exports_dir / f"orders_{stamp}.csv"
+    if not candidate.exists():
+        return candidate
+    suffix = uuid.uuid4().hex[:6]
+    return exports_dir / f"orders_{stamp}_{suffix}.csv"
+
+
+def _handle_export_command(db_path: Path, exports_dir: Path) -> str:
+    exports_dir.mkdir(parents=True, exist_ok=True)
+    primary_path = exports_dir / "orders.csv"
+
+    try:
+        out_path = inventory.export_orders_csv(db_path, primary_path)
+        return f"Export CSV genere : {out_path.name}"
+    except PermissionError:
+        fallback_path = _fallback_export_path(exports_dir)
+        out_path = inventory.export_orders_csv(db_path, fallback_path)
+        return (
+            "Export CSV genere sous un nom de repli (orders.csv verrouille, "
+            f"ex. Excel ouvert) : {out_path.name}"
+        )
+
+def _handle_export_command(
+    db_path: Path,
+    exports_dir: Path,
+    keep_fallbacks: int = 10,
+) -> str:
+    exports_dir.mkdir(parents=True, exist_ok=True)
+    primary_path = exports_dir / "orders.csv"
+
+    try:
+        out_path = inventory.export_orders_csv(db_path, primary_path)
+        inventory.prune_export_fallbacks(exports_dir, keep=keep_fallbacks)
+        return f"Export CSV genere : {out_path.name}"
+    except PermissionError:
+        fallback_path = _fallback_export_path(exports_dir)
+        out_path = inventory.export_orders_csv(db_path, fallback_path)
+        inventory.prune_export_fallbacks(exports_dir, keep=keep_fallbacks)
+        return (
+            "Export CSV genere sous un nom de repli (orders.csv verrouille, "
+            f"ex. Excel ouvert) : {out_path.name}"
+        )
+
+logger = logging.getLogger(__name__)
+
+
+def _handle_export_command(db_path: Path, exports_dir: Path, keep_fallbacks: int = 10) -> str:
+    start = time.perf_counter()
+    exports_dir.mkdir(parents=True, exist_ok=True)
+    primary_path = exports_dir / "orders.csv"
+    fallback_used = False
+
+    try:
+        out_path = inventory.export_orders_csv(db_path, primary_path)
+        removed = inventory.prune_export_fallbacks(exports_dir, keep=keep_fallbacks)
+        reply = f"Export CSV genere : {out_path.name}"
+    except PermissionError:
+        fallback_used = True
+        fallback_path = _fallback_export_path(exports_dir)
+        out_path = inventory.export_orders_csv(db_path, fallback_path)
+        removed = inventory.prune_export_fallbacks(exports_dir, keep=keep_fallbacks)
+        reply = (
+            "Export CSV genere sous un nom de repli (orders.csv verrouille, "
+            f"ex. Excel ouvert) : {out_path.name}"
+        )
+
+    duration_ms = round((time.perf_counter() - start) * 1000, 2)
+    logger.info(
+        "export_orders_completed",
+        extra={
+            "event": "export_orders",
+            "cmd": "EXPORT",
+            "fallback_used": fallback_used,
+            "out_file": out_path.name,
+            "pruned_count": len(removed),
+            "duration_ms": duration_ms,
+        },
+    )
+    return reply

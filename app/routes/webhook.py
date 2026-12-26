@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import os
+import sqlite3
+import tempfile
 from pathlib import Path
 from typing import Any
 
 import requests
 from flask import Blueprint, current_app, jsonify, request
 
+from app.db import get_connection
+from app.logging_json import reset_log_wamid, set_log_wamid
 from app.security import load_admin_phones, normalize_phone, verify_meta_signature
 from app.services.bot_parser import handle_message
 from app.services.command_router import handle_whatsapp_command
@@ -26,14 +30,15 @@ def _cfg() -> Any:
 def _paths(cfg: Any) -> tuple[Path, Path]:
     base_dir = Path(current_app.config.get("BASE_DIR", Path.cwd()))
     db_path = Path(
-        getattr(cfg, "DB_PATH", None)
+        current_app.config.get("DB_PATH")
+        or getattr(cfg, "DB_PATH", None)
         or current_app.config.get("DATABASE_PATH")
         or os.getenv("DATABASE_PATH")
         or (base_dir / "data" / "stock.sqlite3")
     )
     exports_dir = Path(
-        getattr(cfg, "EXPORTS_DIR", None)
-        or current_app.config.get("EXPORTS_DIR")
+        current_app.config.get("EXPORTS_DIR")
+        or getattr(cfg, "EXPORTS_DIR", None)
         or os.getenv("EXPORTS_DIR")
         or (base_dir / "data" / "exports")
     )
@@ -113,7 +118,14 @@ def _extract_messages(payload: dict[str, Any]) -> list[tuple[str | None, str, st
     return out
 
 
-def _dispatch(cfg: Any, db_path: Path, exports_dir: Path, sender: str, text: str, admins: set[str]) -> str:
+def _dispatch(
+    cfg: Any,
+    db_path: Path,
+    exports_dir: Path,
+    sender: str,
+    text: str,
+    admins: set[str],
+) -> str:
     try:
         return handle_whatsapp_command(
             db_path=db_path,
@@ -131,7 +143,12 @@ def _handle_webhook_post():
     cfg = _cfg()
     raw_body = request.get_data()
     sig = request.headers.get("X-Hub-Signature-256")
-    require_sig = os.getenv("REQUIRE_META_SIGNATURE", "true").strip().lower() in ("1", "true", "yes", "on")
+    require_sig = os.getenv("REQUIRE_META_SIGNATURE", "true").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
     if require_sig and not verify_meta_signature(raw_body, sig, _secret(cfg)):
         return jsonify({"error": "invalid signature"}), 401
@@ -145,24 +162,30 @@ def _handle_webhook_post():
     replies: list[dict[str, str]] = []
 
     for msg_id, sender, text in _extract_messages(payload):
-        if not claim_message(db_path, msg_id, sender):
-            replies.append({"message_id": msg_id or "", "to": sender, "status": "duplicate_ignored"})
-            continue
+        token = set_log_wamid(msg_id)
         try:
-            reply = _dispatch(cfg, db_path, exports_dir, sender, text, admins)
-            sent = send_whatsapp_text(sender, reply)
-            mark_message_processed(db_path, msg_id)
-        except Exception:
-            release_message_claim(db_path, msg_id)
-            raise
-        replies.append(
-            {
-                "message_id": msg_id or "",
-                "to": sender,
-                "reply": reply,
-                "sent_via_meta": "true" if sent else "false",
-            }
-        )
+            if not claim_message(db_path, msg_id, sender):
+                replies.append(
+                    {"message_id": msg_id or "", "to": sender, "status": "duplicate_ignored"}
+                )
+                continue
+            try:
+                reply = _dispatch(cfg, db_path, exports_dir, sender, text, admins)
+                sent = send_whatsapp_text(sender, reply)
+                mark_message_processed(db_path, msg_id)
+            except Exception:
+                release_message_claim(db_path, msg_id)
+                raise
+            replies.append(
+                {
+                    "message_id": msg_id or "",
+                    "to": sender,
+                    "reply": reply,
+                    "sent_via_meta": "true" if sent else "false",
+                }
+            )
+        finally:
+            reset_log_wamid(token)
 
     return jsonify({"status": "ok", "replies": replies}), 200
 
@@ -197,5 +220,56 @@ def local_test():
     sender = normalize_phone(payload.get("from", "22890000000")) or "22890000000"
     text = (payload.get("text") or "catalogue").strip()
     db_path, exports_dir = _paths(cfg)
-    reply = _dispatch(cfg, db_path, exports_dir, sender, text, _admins(cfg))
+    token = set_log_wamid("local-test")
+    try:
+        reply = _dispatch(cfg, db_path, exports_dir, sender, text, _admins(cfg))
+    finally:
+        reset_log_wamid(token)
     return jsonify({"reply": reply}), 200
+
+
+def _check_exports_dir(exports_dir: Path) -> tuple[bool, str]:
+    try:
+        exports_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=exports_dir,
+            prefix=".healthz.",
+            suffix=".tmp",
+            delete=True,
+        ):
+            pass
+        return True, "writable"
+    except OSError as exc:
+        return False, f"error:{exc.__class__.__name__}"
+
+
+def _check_sqlite(db_path: Path) -> tuple[bool, str]:
+    conn = None
+    try:
+        conn = get_connection(db_path)
+        mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+        conn.execute("SELECT 1;").fetchone()
+        return True, str(mode).lower()
+    except (sqlite3.Error, OSError) as exc:
+        return False, f"error:{exc.__class__.__name__}"
+    finally:
+        if conn is not None:
+            conn.close()
+
+@webhook_bp.get("/healthz")
+def healthz():
+    cfg = _cfg()
+    db_path, exports_dir = _paths(cfg)
+
+    db_ok, db_detail = _check_sqlite(db_path)
+    exports_ok, exports_detail = _check_exports_dir(exports_dir)
+
+    healthy = db_ok and exports_ok
+    payload = {
+        "status": "ok" if healthy else "degraded",
+        "checks": {
+            "sqlite": {"ok": db_ok, "detail": db_detail},
+            "exports": {"ok": exports_ok, "detail": exports_detail},
+        },
+    }
+    return jsonify(payload), (200 if healthy else 503)
